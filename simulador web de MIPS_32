@@ -347,4 +347,3 @@ function route(){const h=location.hash.slice(1),el=h?document.getElementById(h):
  if(el&&h!='tecnico'&&h!='general')el.scrollIntoView();else scrollTo(0,0)}
 addEventListener('hashchange',route);route();
 </script></body></html>
-```[cite: 1]
