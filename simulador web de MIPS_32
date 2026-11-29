@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>Simulador MIPS multiciclo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&family=IBM+Plex+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="styles.css"></head><body>
+<nav aria-label="Vistas"><a href="#general" id="tg">General</a><a href="#tecnico" id="tt">Técnico</a></nav>
+<main>
+<div class="view" id="v-gen">
+<section id="intro"><h1>Simulador MIPS multiciclo en el navegador</h1>
+<p>Una ruta de datos de 32 bits, basada en un subconjunto de MIPS, que se ejecuta etapa por etapa: busca la instrucción, la decodifica, calcula, accede a memoria y escribe el resultado. Todo el estado vive en JavaScript y no necesita servidor.</p>
+<h3>Objetivos</h3><ul><li>Entender cómo viaja cada instrucción por la ruta de datos y qué señales de control activa en cada ciclo.</li><li>Ensamblar y ejecutar programas completos, viendo PC, bytes leídos, campos, buffers y cambios en registros y memoria.</li><li>Verificar el simulador con pruebas automáticas reproducibles.</li></ul></section>
+
+<section id="resumen"><h2>En pocas palabras</h2>
+<div class="g">
+<div class="pn"><h3>Qué es</h3><p>Un procesador ejecuta un programa instrucción por instrucción. Este simulador lo hace en cámara lenta: cada instrucción pasa por cinco etapas (buscar, entender, calcular, usar la memoria y guardar el resultado) y se ve qué parte del procesador trabaja en cada una.</p></div>
+<div class="pn"><h3>Qué programa corre</h3><p>Para demostrarlo, el procesador ordena una lista de 10 números con Shell sort: primero compara números que están lejos entre sí (5 lugares, luego 2) y acerca los más pequeños al inicio; al final compara vecinos y la lista queda de menor a mayor.</p></div>
+<div class="pn"><h3>Qué mirar</h3><p>Pulsa Ensamblar y luego Ejecutar todo para ver la lista ordenada en la memoria, o avanza etapa por etapa para seguir cada paso. El diagrama resalta las rutas activas y los registros y la memoria marcan lo que cambia.</p></div>
+</div></section>
+
+<section id="sim" class="simple"><h2>Simulador</h2>
+<div class="bar"><button class="p" id="bAsm">Ensamblar</button><button id="bRst">Reiniciar</button><button id="bStg">Avanzar etapa</button><button id="bIns">Avanzar instrucción</button><button class="p" id="bRun">Ejecutar</button><button id="bAll">Ejecutar todo</button><button id="bDet">Mostrar detalles</button>
+<label>Velocidad <input type="range" id="spd" min="5" max="900" value="350"></label><select id="ex"></select><label class="m">.asm <input type="file" id="fl" accept=".asm,.s,.txt"></label></div>
+<div id="msg" class="m" role="status"></div>
+<div class="pn dg"><div class="st" id="stg"></div><br><svg id="dg" viewBox="0 0 900 380" role="img" aria-label="Ruta de datos multiciclo"></svg></div>
+<br><div class="g">
+<div class="pn" style="grid-column:1/-1"><h3>Lista en memoria (palabras 0 a 9)</h3><div class="bars" id="bars"></div></div>
+<div class="pn"><h3>Programa en ensamblador</h3><textarea id="src" spellcheck="false"></textarea><div class="sc"><table id="im"></table></div></div>
+<div class="pn"><h3>Ciclo actual</h3><div class="m">Ciclo <b id="cy">0</b> · instrucciones <b id="ni">0</b></div>
+<div>PC <span class="big" id="pc"></span></div><div class="adv"><div class="m" id="by"></div><br><h3>Campos de la instrucción</h3><div id="fd" class="fl"></div><div class="m" id="dsm"></div><br><h3>Señales de control</h3><div class="sig" id="sg"></div></div></div>
+<div class="pn adv"><h3>Rutas activas y valores</h3><table id="pa"></table><br><h3>Buffers</h3><table id="bf"></table></div>
+<div class="pn"><h3>Registros (resaltado = cambió)</h3><div class="cells" id="rg"></div></div>
+<div class="pn"><h3>Memoria de datos, 64 palabras (la lista ocupa las 10 primeras)</h3><div class="cells sc" id="mm"></div></div>
+<div class="pn"><h3>Cambios del paso y bitácora</h3><div id="chg" class="m ok"></div><div class="lg m" id="lg"></div></div>
+</div></section>
+
+</div>
+<div class="view" id="v-tec" hidden>
+<div class="sub"><a href="#diagrama">Módulos</a><a href="#isa">Instrucciones</a><a href="#algo">Algoritmo</a><a href="#demo">Shell sort</a><a href="#pruebas">Pruebas</a><a href="#alcance">Alcance MIPS32</a><a href="#refs">Referencias</a></div>
+<section id="diagrama"><h2>Diagrama y módulos</h2><p>El diagrama del simulador, en la pestaña General, es el diagrama del diseño: los bloques se iluminan y las flechas muestran su valor cuando participan en la etapa en curso.</p>
+<div class="tbw"><table><tr><th>Módulo</th><th>Función</th></tr>
+<tr><td>PC</td><td>Dirección de la siguiente instrucción. Se incrementa en IF y se sobrescribe en beq y j.</td></tr>
+<tr><td>Memoria de instrucciones</td><td>Entrega 4 bytes (big-endian) en la dirección del PC.</td></tr>
+<tr><td>IR</td><td>Retiene la instrucción durante todo el recorrido.</td></tr>
+<tr><td>Unidad de control</td><td>Máquina de estados IF→ID→EX→MEM→WB que genera las señales según el opcode.</td></tr>
+<tr><td>Banco de registros</td><td>32 registros; $zero siempre vale 0. Lectura en ID, escritura en WB.</td></tr>
+<tr><td>Extensión de signo</td><td>Convierte el inmediato de 16 bits a 32 bits.</td></tr>
+<tr><td>A, B, ALUOut, MDR</td><td>Buffers entre etapas: operandos, resultado de la ALU y dato leído de memoria.</td></tr>
+<tr><td>ALU</td><td>suma, resta, lógicas, comparaciones y desplazamientos; calcula PC+4, destinos de salto y direcciones.</td></tr>
+<tr><td>Memoria de datos</td><td>64 palabras alineadas (256 bytes).</td></tr></table></div></section>
+
+<section id="isa"><h2>Tabla de instrucciones</h2><div class="tbw"><table><tr><th>Instrucción</th><th>Formato</th><th>Opcode / funct</th><th>Operación</th><th>Etapas (ciclos)</th></tr>
+<tr><td>add rd, rs, rt</td><td>R</td><td>0 / 0x20</td><td>rd = rs + rt</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>sub rd, rs, rt</td><td>R</td><td>0 / 0x22</td><td>rd = rs − rt</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>and rd, rs, rt</td><td>R</td><td>0 / 0x24</td><td>rd = rs &amp; rt</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>or rd, rs, rt</td><td>R</td><td>0 / 0x25</td><td>rd = rs | rt</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>slt rd, rs, rt</td><td>R</td><td>0 / 0x2A</td><td>rd = (rs &lt; rt) ? 1 : 0</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>addi rt, rs, imm</td><td>I</td><td>0x08</td><td>rt = rs + imm</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>lw rt, off(rs)</td><td>I</td><td>0x23</td><td>rt = Mem[rs + off]</td><td>IF ID EX MEM WB (5)</td></tr>
+<tr><td>sw rt, off(rs)</td><td>I</td><td>0x2B</td><td>Mem[rs + off] = rt</td><td>IF ID EX MEM (4)</td></tr>
+<tr><td>beq rs, rt, etiqueta</td><td>I</td><td>0x04</td><td>si rs = rt, PC = PC+4 + off·4</td><td>IF ID EX (3)</td></tr>
+<tr><td>j etiqueta</td><td>J</td><td>0x02</td><td>PC = PC[31:28] | addr·4</td><td>IF ID EX (3)</td></tr>
+<tr><td>addu rd, rs, rt</td><td>R</td><td>0 / 0x21</td><td>rd = rs + rt (sin excepción)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>subu rd, rs, rt</td><td>R</td><td>0 / 0x23</td><td>rd = rs − rt (sin excepción)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>xor / nor rd, rs, rt</td><td>R</td><td>0 / 0x26, 0x27</td><td>rd = rs ^ rt / ~(rs | rt)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>sll / srl / sra rd, rt, sh</td><td>R</td><td>0 / 0x00, 0x02, 0x03</td><td>rd = rt desplazado sh bits (lógico o aritmético)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>jr rs</td><td>R</td><td>0 / 0x08</td><td>PC = rs</td><td>IF ID EX (3)</td></tr>
+<tr><td>mult / div rs, rt</td><td>R</td><td>0 / 0x18, 0x1A</td><td>HI:LO = rs × rt; LO = rs ÷ rt y HI = resto</td><td>IF ID EX (3)</td></tr>
+<tr><td>mfhi / mflo rd</td><td>R</td><td>0 / 0x10, 0x12</td><td>rd = HI / LO</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>addiu / slti rt, rs, imm</td><td>I</td><td>0x09, 0x0A</td><td>rt = rs + imm / (rs &lt; imm)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>andi / ori / xori rt, rs, imm</td><td>I</td><td>0x0C, 0x0D, 0x0E</td><td>rt = rs op imm (imm sin signo)</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>lui rt, imm</td><td>I</td><td>0x0F</td><td>rt = imm &lt;&lt; 16</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>bne rs, rt, etiqueta</td><td>I</td><td>0x05</td><td>si rs ≠ rt, PC = PC+4 + off·4</td><td>IF ID EX (3)</td></tr>
+<tr><td>jal etiqueta</td><td>J</td><td>0x03</td><td>$ra = PC+4; PC = PC[31:28] | addr·4</td><td>IF ID EX WB (4)</td></tr>
+<tr><td>nop</td><td>R</td><td>sll $zero, $zero, 0</td><td>no hace nada</td><td>IF ID EX WB (4)</td></tr>
+</table></div></section>
+
+<section id="algo"><h2>Algoritmo</h2>
+<pre>repetir mientras PC &lt; tamaño del programa:
+  IF : IR ← MemInstr[PC]; PC ← PC + 4
+  ID : A ← R[rs]; B ← R[rt]; ALUOut ← PC + (imm &lt;&lt; 2)
+  EX : tipo R   → ALUOut ← A op B
+       addi/lw/sw → ALUOut ← A + imm
+       beq      → si A = B entonces PC ← ALUOut
+       j        → PC ← (PC &amp; 0xF0000000) | (addr &lt;&lt; 2)
+  MEM: lw → MDR ← Mem[ALUOut];  sw → Mem[ALUOut] ← B
+  WB : R → R[rd] ← ALUOut;  addi → R[rt] ← ALUOut;  lw → R[rt] ← MDR</pre>
+<p>El ensamblador hace dos pasadas: la primera asigna direcciones a las etiquetas y la segunda codifica cada instrucción en 32 bits.</p></section>
+
+<section id="demo"><h2>Programa de demostración: Shell sort</h2>
+<p>Para exhibir el procesador se ejecuta un Shell sort de 10 enteros. Es un buen programa de prueba porque ejercita carga y almacenamiento (<code>lw</code>, <code>sw</code>), comparación (<code>slt</code>, <code>beq</code>), aritmética de índices (<code>add</code>, <code>sub</code>, <code>addi</code>) y saltos incondicionales (<code>j</code>).</p>
+<pre>para cada salto en [5, 2, 1]:
+  para i desde salto hasta n-1:
+    temp ← a[i];  j ← i
+    mientras j ≥ salto y a[j-salto] &gt; temp:
+      a[j] ← a[j-salto];  j ← j - salto
+    a[j] ← temp</pre>
+<p>La secuencia de saltos 5, 2, 1 (la original de Shell, n/2 repetido) se guarda ya convertida a bytes (20, 8, 4) en una tabla en memoria cerrada con un 0 como centinela, y todos los índices se manejan en bytes (a[k] está en 4·k). El arreglo inicial es 34, 8, 64, 51, 32, 21, 5, 13, 2, 27 y al terminar las palabras 0 a 9 de memoria quedan en 2, 5, 8, 13, 21, 27, 32, 34, 51, 64.</p></section>
+
+<section id="pruebas"><h2>Pruebas</h2><p>Cada prueba ensambla un programa, lo ejecuta completo y compara registros, memoria o número de ciclos con el valor esperado.</p>
+<div class="bar"><button class="p" id="bTest">Ejecutar pruebas</button></div><div id="tr" class="pn m">Pulsa «Ejecutar pruebas» para ver los resultados.</div></section>
+
+<section id="alcance"><h2>Alcance respecto a MIPS32</h2><p>El simulador implementa en 32 bits 30 instrucciones enteras de MIPS32 con su codificación real: aritmética y lógica (con y sin inmediato), desplazamientos, <code>lui</code>, <code>mult</code>/<code>div</code> con HI y LO, <code>lw</code>/<code>sw</code>, <code>beq</code>/<code>bne</code>, <code>j</code>/<code>jal</code>/<code>jr</code> y <code>nop</code>; los registros usan sus 32 nombres estándar.</p></section>
+
+<section id="refs"><h2>Referencias</h2><ul>
+<li>Patterson, D. y Hennessy, J. <i>Computer Organization and Design: The Hardware/Software Interface</i>, MIPS Edition. Morgan Kaufmann. Capítulo 4, ruta de datos multiciclo.</li>
+<li>MIPS Technologies. <i>MIPS32 Architecture For Programmers</i>, Vol. II: The MIPS32 Instruction Set.</li>
+<li>Sweetman, D. <i>See MIPS Run</i>. Morgan Kaufmann.</li></ul></section>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id),hx=x=>'0x'+(x>>>0).toString(16).padStart(8,'0'),h2=x=>(x&255).toString(16).padStart(2,'0');
+const RG={zero:0,gp:28,sp:29,fp:30,ra:31,v0:2,v1:3,a0:4,a1:5,a2:6,a3:7,at:1,k0:26,k1:27};for(let i=0;i<8;i++){RG['t'+i]=8+i;RG['s'+i]=16+i}RG.t8=24;RG.t9=25;
+const nm=[];for(const k in RG)nm[RG[k]]=nm[RG[k]]||k;
+const reg=s=>{s=s.trim().replace('$','');if(/^\d+$/.test(s)&&+s<32)return+s;if(s in RG)return RG[s];throw Error('Registro inválido: '+s)};
+const imm=s=>{const v=Number(s);if(!Number.isInteger(v)||v<-32768||v>32767)throw Error('Inmediato inválido: '+s);return v&0xffff};
+const need=(a,n)=>{if(a.length!=n||a.some(x=>!x))throw Error('Se esperaban '+n+' operandos')};
+const FN={add:32,addu:33,sub:34,subu:35,and:36,or:37,xor:38,nor:39,slt:42},SH={sll:0,srl:2,sra:3},FNR={0:'sll',2:'srl',3:'sra'};for(const k in FN)FNR[FN[k]]=k;
+const IT={addi:8,addiu:9,slti:10},IU={andi:12,ori:13,xori:14},OPS={8:'+',9:'+',35:'+',43:'+',10:'<',12:'&',13:'|',14:'^'};
+const immu=s=>{const v=Number(s);if(!Number.isInteger(v)||v<0||v>65535)throw Error('Inmediato inválido (0 a 65535): '+s);return v};
+function enc({l,pc},lab){const m=l.match(/^(\w+)\s*(.*)$/),op=m[1].toLowerCase(),a=m[2].split(',').map(s=>s.trim()),tg=s=>{if(!(s in lab))throw Error('Etiqueta no definida: '+s);return lab[s]};
+ if(op=='nop')return 0;
+ if(op in FN){need(a,3);return(reg(a[1])<<21|reg(a[2])<<16|reg(a[0])<<11|FN[op])>>>0}
+ if(op in SH){need(a,3);const s=Number(a[2]);if(!Number.isInteger(s)||s<0||s>31)throw Error('Desplazamiento inválido: '+a[2]);return(reg(a[1])<<16|reg(a[0])<<11|s<<6|SH[op])>>>0}
+ if(op=='jr'){need(a,1);return(reg(a[0])<<21|8)>>>0}
+ if(op=='mult'||op=='div'){need(a,2);return(reg(a[0])<<21|reg(a[1])<<16|(op=='mult'?24:26))>>>0}
+ if(op=='mfhi'||op=='mflo'){need(a,1);return(reg(a[0])<<11|(op=='mfhi'?16:18))>>>0}
+ if(op in IT){need(a,3);return(IT[op]<<26|reg(a[1])<<21|reg(a[0])<<16|imm(a[2]))>>>0}
+ if(op in IU){need(a,3);return(IU[op]<<26|reg(a[1])<<21|reg(a[0])<<16|immu(a[2]))>>>0}
+ if(op=='lui'){need(a,2);return(15<<26|reg(a[0])<<16|immu(a[1]))>>>0}
+ if(op=='lw'||op=='sw'){need(a,2);const q=a[1].match(/^(-?\w+)\((.+)\)$/);if(!q)throw Error('Use el formato desplazamiento(base)');return(((op=='lw'?35:43)<<26)|reg(q[2])<<21|reg(a[0])<<16|imm(q[1]))>>>0}
+ if(op=='beq'||op=='bne'){need(a,3);return((op=='beq'?4:5)<<26|reg(a[0])<<21|reg(a[1])<<16|(((tg(a[2])-(pc+4))/4)&0xffff))>>>0}
+ if(op=='j'||op=='jal'){need(a,1);return((op=='j'?2:3)<<26|(tg(a[0])>>2))>>>0}
+ throw Error('Instrucción no soportada: '+op)}
+function asm(src){const items=[],lab={};let pc=0;
+ src.split('\n').forEach((l,i)=>{l=l.replace(/#.*/,'').trim();let m;while((m=l.match(/^(\w+):\s*(.*)$/))){lab[m[1]]=pc;l=m[2]}if(l){items.push({l,i:i+1,pc});pc+=4}});
+ return items.map(it=>{try{return enc(it,lab)}catch(e){throw Error('Línea '+it.i+': '+e.message)}})}
+const fields=w=>({op:w>>>26,rs:w>>>21&31,rt:w>>>16&31,rd:w>>>11&31,sh:w>>>6&31,fn:w&63,im:(w<<16)>>16,ad:w&0x3ffffff});
+function dis(w){const f=fields(w),n=i=>'$'+nm[i],IM={8:'addi',9:'addiu',10:'slti'},IU={12:'andi',13:'ori',14:'xori'};if(w==0)return'nop';
+ if(f.op==0){const m=FNR[f.fn];if(f.fn<4&&m)return`${m} ${n(f.rd)}, ${n(f.rt)}, ${f.sh}`;if(m)return`${m} ${n(f.rd)}, ${n(f.rs)}, ${n(f.rt)}`;
+  if(f.fn==8)return`jr ${n(f.rs)}`;if(f.fn==16||f.fn==18)return`${f.fn==16?'mfhi':'mflo'} ${n(f.rd)}`;if(f.fn==24||f.fn==26)return`${f.fn==24?'mult':'div'} ${n(f.rs)}, ${n(f.rt)}`;return'?'}
+ if(f.op in IM)return`${IM[f.op]} ${n(f.rt)}, ${n(f.rs)}, ${f.im}`;if(f.op in IU)return`${IU[f.op]} ${n(f.rt)}, ${n(f.rs)}, ${f.im&0xffff}`;
+ if(f.op==15)return`lui ${n(f.rt)}, ${f.im&0xffff}`;
+ if(f.op==35||f.op==43)return`${f.op==35?'lw':'sw'} ${n(f.rt)}, ${f.im}(${n(f.rs)})`;
+ if(f.op==4||f.op==5)return`${f.op==4?'beq':'bne'} ${n(f.rs)}, ${n(f.rt)}, ${f.im}`;if(f.op==2||f.op==3)return`${f.op==2?'j':'jal'} ${hx(f.ad<<2)}`;return'?'}
+const EX={'Shell sort':`      addi $t0, $zero, 34
+      sw   $t0, 0($zero)
+      addi $t0, $zero, 8
+      sw   $t0, 4($zero)
+      addi $t0, $zero, 64
+      sw   $t0, 8($zero)
+      addi $t0, $zero, 51
+      sw   $t0, 12($zero)
+      addi $t0, $zero, 32
+      sw   $t0, 16($zero)
+      addi $t0, $zero, 21
+      sw   $t0, 20($zero)
+      addi $t0, $zero, 5
+      sw   $t0, 24($zero)
+      addi $t0, $zero, 13
+      sw   $t0, 28($zero)
+      addi $t0, $zero, 2
+      sw   $t0, 32($zero)
+      addi $t0, $zero, 27
+      sw   $t0, 36($zero)
+      addi $t0, $zero, 20
+      sw   $t0, 64($zero)
+      addi $t0, $zero, 8
+      sw   $t0, 68($zero)
+      addi $t0, $zero, 4
+      sw   $t0, 72($zero)
+      addi $s0, $zero, 40
+      addi $s1, $zero, 64
+pasada:   lw   $s2, 0($s1)
+      beq  $s2, $zero, fin
+      add  $t0, $zero, $s2
+for_i:    slt  $t5, $t0, $s0
+      beq  $t5, $zero, sig_gap
+      lw   $t2, 0($t0)
+      add  $t1, $zero, $t0
+mientras: slt  $t5, $t1, $s2
+      beq  $t5, $zero, comparar
+      j    colocar
+comparar: sub  $t3, $t1, $s2
+      lw   $t4, 0($t3)
+      slt  $t5, $t2, $t4
+      beq  $t5, $zero, colocar
+      sw   $t4, 0($t1)
+      add  $t1, $zero, $t3
+      j    mientras
+colocar:  sw   $t2, 0($t1)
+      addi $t0, $t0, 4
+      j    for_i
+sig_gap:  addi $s1, $s1, 4
+      j    pasada
+fin:`,
+'Suma 1..5':`      addi $t0, $zero, 5
+      addi $t1, $zero, 0
+loop: add  $t1, $t1, $t0
+      addi $t0, $t0, -1
+      beq  $t0, $zero, fin
+      j    loop
+fin:  sw   $t1, 0($zero)
+      lw   $t2, 0($zero)`,
+'Lógica y slt':`addi $t0, $zero, 12
+addi $t1, $zero, 10
+and  $t2, $t0, $t1
+or   $t3, $t0, $t1
+slt  $t4, $t1, $t0
+sub  $t5, $t1, $t0`,
+'Arreglo en memoria':`      addi $t0, $zero, 1
+      addi $t1, $zero, 0
+      addi $t2, $zero, 5
+loop: sw   $t0, 0($t1)
+      addi $t0, $t0, 1
+      addi $t1, $t1, 4
+      beq  $t0, $t2, fin
+      j    loop
+fin:  lw   $s0, 12($zero)`};
+let prog=[],S,log=[],timer=null;
+const SIGS=['RegDst','RegWrite','ALUSrcA','ALUSrcB','ALUOp','MemRead','MemWrite','MemtoReg','IorD','IRWrite','PCWrite','PCWriteCond','PCSource'];
+function reset(){S={pc:0,r:Array(32).fill(0),m:Array(64).fill(0),hi:0,lo:0,ir:0,A:0,B:0,out:0,mdr:0,tgt:0,st:0,cyc:0,ins:0,halt:false,v:null,cr:[],cm:[]};log=[]}
+function say(t){log.unshift(t);if(log.length>300)log.pop()}
+function step(){if(S.halt)return;
+ if(S.st==0&&(S.pc>=prog.length*4||S.pc%4)){S.halt=true;S.v=null;say('Fin: el PC salió del código');return}
+ const st=S.st,sg={},P=[],C=[];let f,by=null,bl='',ms='',nx=0;S.cr=[];S.cm=[];
+ const wr=(i,v)=>{if(i){C.push(`$${nm[i]}: ${S.r[i]} → ${v}`);S.cr.push(i);S.r[i]=v}};
+ if(st==0){const w=prog[S.pc/4],o=S.pc;by=[w>>>24,w>>>16,w>>>8,w].map(h2);bl='Bytes leídos @'+hx(o);S.ir=w;S.pc=o+4;f=fields(w);
+  Object.assign(sg,{IorD:0,MemRead:1,IRWrite:1,ALUSrcA:0,ALUSrcB:'01',ALUOp:'add',PCWrite:1,PCSource:'00'});
+  P.push(['pc_im',hx(o)],['im_ir',hx(w)],['pc_alu',hx(o)+' + 4'],['alu_pc',hx(S.pc)]);ms=`IR ← ${hx(w)} (${dis(w)}); PC ← ${hx(S.pc)}`;nx=1}
+ else{f=fields(S.ir);const op=f.op;
+  if(st==1){S.A=S.r[f.rs];S.B=S.r[f.rt];S.tgt=S.out=(S.pc+(f.im<<2))>>>0;
+   Object.assign(sg,{ALUSrcA:0,ALUSrcB:'11',ALUOp:'add'});
+   P.push(['ir_rf',`$${nm[f.rs]},$${nm[f.rt]}`],['ir_se',f.im],['rf_a',S.A],['rf_b',S.B],['pc_alu',hx(S.pc)],['se_alu',f.im<<2],['alu_out',hx(S.tgt)]);ms=`A ← ${S.A}; B ← ${S.B}; ALUOut ← destino de salto ${hx(S.tgt)}`;nx=2}
+  else if(st==2){const{A,B}=S,u=f.im&0xffff;
+   if(op==0){const fn=f.fn,AL={32:(A+B)|0,33:(A+B)|0,34:(A-B)|0,35:(A-B)|0,36:A&B,37:A|B,38:A^B,39:~(A|B),42:A<B?1:0,0:B<<f.sh,2:(B>>>f.sh)|0,3:B>>f.sh};
+    if(fn in AL||fn==16||fn==18){S.out=fn==16?S.hi:fn==18?S.lo:AL[fn];Object.assign(sg,{ALUSrcA:1,ALUSrcB:'00',ALUOp:'10'});P.push(['a_alu',A],['b_alu',B],['alu_out',S.out]);
+     ms='ALUOut ← '+(fn==16?'HI':fn==18?'LO':fn<4?B+' '+FNR[fn]+' '+f.sh:A+' '+FNR[fn]+' '+B)+' = '+S.out;nx=4}
+    else if(fn==8){S.pc=A>>>0;Object.assign(sg,{ALUSrcA:1,PCWrite:1,PCSource:'11'});P.push(['a_alu',A],['alu_pc',hx(S.pc)]);ms='PC ← $'+nm[f.rs]+' = '+hx(S.pc);S.ins++}
+    else if(fn==24){const q=BigInt(A)*BigInt(B);S.lo=Number(BigInt.asIntN(32,q));S.hi=Number(BigInt.asIntN(32,q>>32n));Object.assign(sg,{ALUSrcA:1,ALUSrcB:'00',ALUOp:'10'});P.push(['a_alu',A],['b_alu',B]);ms='HI:LO ← '+A+' × '+B+' (HI='+S.hi+', LO='+S.lo+')';S.ins++}
+    else if(fn==26){if(B!=0){S.lo=Math.trunc(A/B)|0;S.hi=A%B}Object.assign(sg,{ALUSrcA:1,ALUSrcB:'00',ALUOp:'10'});P.push(['a_alu',A],['b_alu',B]);ms=B?'LO ← '+S.lo+'; HI ← '+S.hi+' ('+A+' ÷ '+B+')':'División entre 0: HI y LO sin cambio';S.ins++}
+    else{S.halt=true;ms='Función no soportada'}}
+   else if([8,9,10,12,13,14,15,35,43].includes(op)){S.out=op==10?(A<f.im?1:0):op==12?A&u:op==13?A|u:op==14?A^u:op==15?u<<16:(A+f.im)|0;
+    Object.assign(sg,{ALUSrcA:1,ALUSrcB:'10',ALUOp:op>=12&&op<=14?'logic':'add'});P.push(['a_alu',A],['se_alu',f.im],['alu_out',S.out]);
+    ms='ALUOut ← '+(op==15?u+' << 16':A+' '+OPS[op]+' '+(op>=12?u:f.im))+' = '+S.out;nx=op>=35?3:4}
+   else if(op==4||op==5){const eq=A==B,z=eq==(op==4);Object.assign(sg,{ALUSrcA:1,ALUSrcB:'00',ALUOp:'sub',PCWriteCond:1,PCSource:'01'});P.push(['a_alu',A],['b_alu',B]);
+    if(z){S.pc=S.tgt;P.push(['alu_pc',hx(S.pc)])}ms=(eq?'A = B: ':'A ≠ B: ')+(z?'salto tomado, PC ← '+hx(S.pc):'salto no tomado');S.ins++}
+   else if(op==2||op==3){if(op==3)S.out=S.pc;S.pc=((S.pc&0xf0000000)|(f.ad<<2))>>>0;Object.assign(sg,{PCWrite:1,PCSource:'10'});P.push(['alu_pc',hx(S.pc)]);
+    ms=(op==3?'$ra ← PC+4 = '+S.out+'; ':'')+'PC ← '+hx(S.pc);if(op==3)nx=4;else S.ins++}
+   else{S.halt=true;ms='Opcode no soportado'}}
+  else if(st==3){const ad=S.out;if(ad<0||ad%4||ad>=256){S.halt=true;ms='Dirección de memoria inválida: '+ad}
+   else if(op==35){S.mdr=S.m[ad/4];const w=S.mdr;by=[w>>>24,w>>>16,w>>>8,w].map(h2);bl='Bytes leídos @'+hx(ad);Object.assign(sg,{IorD:1,MemRead:1});P.push(['out_dm','dir '+hx(ad)],['dm_mdr',S.mdr]);ms=`MDR ← Mem[${hx(ad)}] = ${S.mdr}`;nx=4}
+   else{C.push(`mem[${hx(ad)}]: ${S.m[ad/4]} → ${S.B}`);S.cm.push(ad/4);S.m[ad/4]=S.B;Object.assign(sg,{IorD:1,MemWrite:1});P.push(['out_dm',`dir ${hx(ad)} dato ${S.B}`]);ms=`Mem[${hx(ad)}] ← ${S.B}`;S.ins++}}
+  else{const rd=op==0?f.rd:op==3?31:f.rt,v=op==35?S.mdr:S.out;wr(rd,v);Object.assign(sg,{RegDst:op==0?1:0,RegWrite:1,MemtoReg:op==35?1:0});P.push([op==35?'mdr_rf':'out_rf',v]);ms='$'+nm[rd]+' ← '+v;S.ins++}}
+ S.cyc++;S.v={st,by,bl,f,sg,P,C,ms,w:S.ir};say(`#${S.cyc} ${['IF','ID','EX','MEM','WB'][st]} · ${ms}`);
+ if(!S.halt)S.st=nx}
+const BK={PC:[20,150,56,44,'PC'],IM:[110,130,92,84,'Mem. instr.'],IR:[240,150,52,44,'IR'],CU:[240,40,110,44,'Control'],RF:[340,130,96,84,'Registros'],SE:[340,246,96,40,'Ext. signo'],A:[480,130,46,30,'A'],B:[480,184,46,30,'B'],ALU:[570,136,70,76,'ALU'],OUT:[690,136,64,40,'ALUOut'],DM:[690,230,100,70,'Mem. datos'],MDR:[820,236,60,40,'MDR']};
+const ED=[['pc_im','PC','IM',0],['im_ir','IM','IR',0],['ir_rf','IR','RF',0],['ir_se','IR','SE',0],['rf_a','RF','A',0],['rf_b','RF','B',0],['a_alu','A','ALU',0],['b_alu','B','ALU',0],['se_alu','SE','ALU',0],['pc_alu','PC','ALU',-150],['alu_out','ALU','OUT',0],['out_dm','OUT','DM',0],['dm_mdr','DM','MDR',0],['alu_pc','ALU','PC',-330],['out_rf','OUT','RF',90],['mdr_rf','MDR','RF',-190]];
+const ctr=k=>{const b=BK[k];return[b[0]+b[2]/2,b[1]+b[3]/2]};
+function drawDg(){const act={};(S.v?S.v.P:[]).forEach(([k,v])=>act[k]=v);const on=new Set();let e='',t='';
+ ED.forEach(([id,a,b,c])=>{const[x1,y1]=ctr(a),[x2,y2]=ctr(b),dx=x2-x1,dy=y2-y1,L=Math.hypot(dx,dy),mx=(x1+x2)/2-dy/L*c,my=(y1+y2)/2+dx/L*c,a1=id in act;
+  if(a1){on.add(a);on.add(b)}const p=`M${x1} ${y1}Q${mx} ${my} ${x2} ${y2}`;e+=`<path class="ed${a1?' on':''}" d="${p}"/>`;
+  if(a1)t+=`<text class="ev" x="${(x1+2*mx+x2)/4}" y="${(y1+2*my+y2)/4-5}" text-anchor="middle">${act[id]}</text>`});
+ const vals={PC:hx(S.pc),IR:hx(S.ir),A:S.A,B:S.B,OUT:S.out,MDR:S.mdr};
+ let bs='';for(const k in BK){const[x,y,w,h,l]=BK[k];bs+=`<rect class="bk${on.has(k)?' on':''}" x="${x}" y="${y}" width="${w}" height="${h}" rx="5"/><text class="lb" x="${x+w/2}" y="${y+16}" text-anchor="middle">${l}</text>`;
+  if(k in vals)bs+=`<text x="${x+w/2}" y="${y+h-6}" text-anchor="middle" font-size="${String(vals[k]).length>8?8:10}">${vals[k]}</text>`}
+ $('dg').innerHTML=e+bs+t+'<path class="ed" stroke-dasharray="4" d="M295 150L295 84"/>'}
+function render(){const v=S.v;drawDg();
+ $('stg').innerHTML=['IF','ID','EX','MEM','WB'].map((n,i)=>`<span class="${v&&v.st==i?'on':!S.halt&&S.st==i?'nx':''}">${n}</span>`).join('');
+ $('cy').textContent=S.cyc;$('ni').textContent=S.ins;$('pc').textContent=hx(S.pc);
+ $('by').textContent=v&&v.by?v.bl+': '+v.by.join(' '):'Bytes leídos: —';
+ if(v&&v.f){const f=v.f,b=(n,l)=>((n>>>0).toString(2).padStart(l,'0')),t=f.op==0?[['op',f.op,6],['rs',f.rs,5],['rt',f.rt,5],['rd',f.rd,5],['shamt',f.sh,5],['funct',f.fn,6]]:f.op==2?[['op',f.op,6],['addr',f.ad,26]]:[['op',f.op,6],['rs',f.rs,5],['rt',f.rt,5],['imm',f.im&0xffff,16]];
+  $('fd').innerHTML=t.map(([n,x,l])=>`<div><b>${n}</b>${b(x,l)}<br>${n=='imm'?f.im:x}</div>`).join('');$('dsm').textContent=`${f.op==0?'Tipo R':f.op==2?'Tipo J':'Tipo I'} · ${hx(v.w)} · ${dis(v.w)}`}
+ else{$('fd').innerHTML='';$('dsm').textContent='Avance una etapa para ver la instrucción.'}
+ $('sg').innerHTML=SIGS.map(n=>{const x=v?v.sg[n]:undefined;return`<span class="${x!==undefined&&x!==0?'a':''}">${n}=${x===undefined?0:x}</span>`}).join('');
+ $('pa').innerHTML=v?v.P.map(([k,x])=>{const e=ED.find(q=>q[0]==k);return`<tr><td>${e[1]} → ${e[2]}</td><td class="v">${x}</td></tr>`}).join(''):'<tr><td>Sin actividad</td></tr>';
+ $('bf').innerHTML=[['PC',hx(S.pc)],['IR',hx(S.ir)],['A',S.A],['B',S.B],['ALUOut',S.out],['MDR',S.mdr]].map(([a,b])=>`<tr><td>${a}</td><td class="v">${b}</td></tr>`).join('');
+ $('rg').innerHTML=S.r.map((x,i)=>`<div class="${S.cr.includes(i)?'ch':''}"><span>$${nm[i]}</span><span>${x}</span></div>`).join('')+`<div><span>HI</span><span>${S.hi}</span></div><div><span>LO</span><span>${S.lo}</span></div>`;
+ {const v=S.m.slice(0,10),mx=Math.max(1,...v.map(Math.abs));$('bars').innerHTML=v.map((x,i)=>`<div class="${S.cm.includes(i)?'ch':''}"><i style="height:${Math.max(2,Math.abs(x)/mx*88)}%"></i><span>${x}</span></div>`).join('')}
+ $('mm').innerHTML=S.m.map((x,i)=>`<div class="${S.cm.includes(i)?'ch':''}${i<10?' dt':''}"><span>${i*4}</span><span>${x}</span></div>`).join('');
+ $('chg').textContent=v&&v.C.length?v.C.join('  |  '):'';$('lg').innerHTML=log.map(x=>`<div>${x}</div>`).join('');
+ $('im').innerHTML='<tr><th>Dir.</th><th>Hex</th><th>Instrucción</th></tr>'+prog.map((w,i)=>`<tr class="${i*4==S.pc&&!S.halt?'cur':''}"><td class="v">${i*4}</td><td class="v">${hx(w)}</td><td class="v">${dis(w)}</td></tr>`).join('');
+ if(S.halt&&!timer)$('msg').innerHTML='<span class="ok">Ejecución terminada.</span>'}
+function stop(){clearInterval(timer);timer=null;$('bRun').textContent='Ejecutar'}
+function doAsm(){stop();try{prog=asm($('src').value);reset();$('msg').innerHTML=`<span class="ok">Ensamblado: ${prog.length} instrucciones.</span>`}catch(e){$('msg').innerHTML=`<span class="err">${e.message}</span>`}render()}
+$('bAsm').onclick=doAsm;$('bRst').onclick=()=>{stop();reset();$('msg').textContent='Estado reiniciado.';render()};
+$('bStg').onclick=()=>{stop();step();render()};
+$('bIns').onclick=()=>{stop();do step();while(!S.halt&&S.st!=0);render()};
+$('bRun').onclick=()=>{if(timer)return stop();if(S.halt)reset();$('bRun').textContent='Pausa';timer=setInterval(()=>{if(S.halt||S.cyc>20000){stop();render();return}step();render()},+$('spd').value)};
+$('bAll').onclick=()=>{stop();if(S.halt)reset();while(!S.halt&&S.cyc<20000)step();render()};
+$('bDet').onclick=()=>{const s=$('sim').classList.toggle('simple');$('bDet').textContent=s?'Mostrar detalles':'Ocultar detalles'};
+$('spd').oninput=()=>{if(timer){clearInterval(timer);timer=null;$('bRun').click()}};
+$('ex').innerHTML=Object.keys(EX).map(k=>`<option>${k}</option>`).join('');$('ex').onchange=()=>{$('src').value=EX[$('ex').value];doAsm()};
+$('fl').onchange=e=>{const f=e.target.files[0];if(f)f.text().then(t=>{$('src').value=t;doAsm()})};
+function exec(src){const p=prog,s=S,l=log;try{prog=asm(src);reset();while(!S.halt&&S.cyc<20000)step();return S}finally{const r=S;prog=p;S=s;log=l;}}
+const TESTS=[['Suma 1..5: $t1, $t2 y mem[0] valen 15',EX['Suma 1..5'],s=>s.r[9]==15&&s.r[10]==15&&s.m[0]==15],
+['Lógica y slt: and=8, or=14, slt=1, sub=−2',EX['Lógica y slt'],s=>s.r[10]==8&&s.r[11]==14&&s.r[12]==1&&s.r[13]==-2],
+['Arreglo: mem[0..3]=1,2,3,4 y $s0=4',EX['Arreglo en memoria'],s=>s.m.slice(0,4).join()=='1,2,3,4'&&s.r[16]==4],
+['Shell sort: mem[0..9] queda ordenada y la tabla de saltos intacta',EX['Shell sort'],s=>s.m.slice(0,10).join()=='2,5,8,13,21,27,32,34,51,64'&&s.m.slice(16,20).join()=='20,8,4,0'],
+['beq tomado salta la instrucción siguiente',`addi $t0,$zero,7
+sw $t0,8($zero)
+lw $t1,8($zero)
+beq $t0,$t1,ok
+addi $t2,$zero,99
+ok: addi $t3,$zero,1`,s=>s.m[2]==7&&s.r[9]==7&&s.r[10]==0&&s.r[11]==1],
+['$zero no se modifica','addi $zero,$zero,5',s=>s.r[0]==0],
+['Ciclos: R=4, lw=5, sw=4, beq=3, j=3 (total 23)',`add $t0,$t0,$t0
+lw $t1,0($zero)
+sw $t1,4($zero)
+beq $zero,$zero,a
+a: j b
+b: add $t0,$t0,$t0`,s=>s.cyc==23],
+['bne, slti, andi, ori, xori y lui',`addi $t0,$zero,5
+addi $t1,$zero,0
+loop: addi $t1,$t1,2
+addi $t0,$t0,-1
+bne $t0,$zero,loop
+slti $t2,$t1,11
+ori $t3,$zero,255
+andi $t4,$t3,15
+xori $t5,$t3,255
+lui $t6,1`,s=>s.r[9]==10&&s.r[10]==1&&s.r[11]==255&&s.r[12]==15&&s.r[13]==0&&s.r[14]==65536],
+['sll, srl, sra, xor, nor, addu y subu',`addi $t0,$zero,-8
+sll $t1,$t0,2
+srl $t2,$t0,28
+sra $t3,$t0,1
+xor $t4,$t0,$t0
+nor $t5,$zero,$zero
+addu $t6,$t0,$t0
+subu $t7,$t0,$t1`,s=>s.r[9]==-32&&s.r[10]==15&&s.r[11]==-4&&s.r[12]==0&&s.r[13]==-1&&s.r[14]==-16&&s.r[15]==24],
+['jal/jr, mult/div, mfhi/mflo',`addi $t0,$zero,7
+jal f
+j fin
+f: addi $t0,$t0,1
+jr $ra
+fin: addi $t1,$zero,-6
+addi $t2,$zero,4
+mult $t1,$t2
+mflo $t3
+div $t1,$t2
+mflo $t4
+mfhi $t5`,s=>s.r[8]==8&&s.r[31]==8&&s.r[11]==-24&&s.r[12]==-1&&s.r[13]==-2],
+['Error: etiqueta inexistente se reporta','j nada',null]];
+$('bTest').onclick=()=>{$('tr').innerHTML=TESTS.map(([n,src,fn])=>{let ok;try{const s=exec(src);ok=fn?fn(s):false}catch(e){ok=!fn}return`<div class="${ok?'ok':'err'}">${ok?'✔':'✘'} ${n}</div>`}).join('')};
+$('src').value=EX['Shell sort'];doAsm();
+function route(){const h=location.hash.slice(1),el=h?document.getElementById(h):null,t=h=='tecnico'||!!(el&&$('v-tec').contains(el)),on=(a,x)=>x?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current');
+ $('v-tec').hidden=!t;$('v-gen').hidden=t;on($('tg'),!t);on($('tt'),t);
+ if(el&&h!='tecnico'&&h!='general')el.scrollIntoView();else scrollTo(0,0)}
+addEventListener('hashchange',route);route();
+</script></body></html>
+```[cite: 1]
